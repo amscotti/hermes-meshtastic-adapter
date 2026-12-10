@@ -25,6 +25,24 @@ uv pip install -r requirements.txt -r requirements-dev.txt
   `NousResearch/hermes-agent` into `_deps/`). Without it, `gateway.*` import
   failures are expected, not a bug.
 
+### Clean machine (no local Hermes checkout)
+
+`scripts/setup-dev.sh` bootstraps a machine that has neither `uv` nor
+`~/.hermes/hermes-agent`. It follows `.github/workflows/ci.yml`: Python 3.11,
+`NousResearch/hermes-agent` at the commit that workflow pins (the script
+reads the pin from the workflow), then `uv pip install -e` of that checkout
+plus `requirements.txt` and `requirements-dev.txt` into the repo `.venv`.
+The script installs dependencies and checks out Hermes. Tests use
+`MockSerialInterface`. The plugin's transports are serial, TCP, and that mock.
+
+```bash
+bash scripts/setup-dev.sh
+export HERMES_AGENT_PATH="$PWD/_deps/hermes-agent"
+```
+
+`_deps/` is gitignored. For the gate commands below, point pyrefly
+`--search-path` at `$HERMES_AGENT_PATH`.
+
 ### Run the suite
 
 ```bash
