@@ -94,6 +94,12 @@ _XEDDSA_SIGNING_VERSION = 0x01
 _XEDDSA_FLAG_WANT_RESPONSE = 0x01
 _XEDDSA_FLAG_HAS_BITFIELD = 0x02
 _XEDDSA_SIGNATURE_LEN = 64
+_DATA_XEDDSA_SIGNATURE_FIELD = 10
+_VARINT_MAX_BYTES = 10
+_WIRE_VARINT = 0
+_WIRE_FIXED64 = 1
+_WIRE_LEN = 2
+_WIRE_FIXED32 = 5
 _CURVE25519_KEY_LEN = 32
 _CURVE25519_P = 2**255 - 19
 _TEXT_PORTNUM = 1
@@ -576,14 +582,121 @@ def _ed25519_verify(public_key: bytes, signature: bytes, message: bytes) -> bool
     return True
 
 
+class _MalformedWire(ValueError):
+    """The serialized ``Data`` bytes are not a well-formed protobuf message."""
+
+
+def _read_varint(data: bytes, pos: int) -> tuple[int, int]:
+    value = 0
+    for index in range(_VARINT_MAX_BYTES):
+        if pos + index >= len(data):
+            break
+        byte = data[pos + index]
+        value |= (byte & 0x7F) << (7 * index)
+        if not byte & 0x80:
+            return value, pos + index + 1
+    raise _MalformedWire("truncated or over-long varint")
+
+
+def _skip_wire_value(data: bytes, pos: int, wire_type: int) -> int:
+    """Position after one field value of ``wire_type``. Groups are not accepted."""
+    if wire_type == _WIRE_VARINT:
+        return _read_varint(data, pos)[1]
+    if wire_type == _WIRE_FIXED64:
+        end = pos + 8
+    elif wire_type == _WIRE_FIXED32:
+        end = pos + 4
+    elif wire_type == _WIRE_LEN:
+        length, start = _read_varint(data, pos)
+        end = start + length
+    else:
+        raise _MalformedWire(f"unsupported wire type {wire_type}")
+    if end > len(data):
+        raise _MalformedWire("field runs past the end of the message")
+    return end
+
+
+def _scan_signature_field(data: bytes) -> bytes | None:
+    """The one ``xeddsa_signature`` value in serialized ``Data``, or None when absent.
+
+    Raises ``_MalformedWire`` for anything that is not exactly one
+    length-delimited occurrence of field 10 inside a well-formed message.
+    """
+    found: bytes | None = None
+    pos = 0
+    while pos < len(data):
+        tag, pos = _read_varint(data, pos)
+        field, wire_type = tag >> 3, tag & 0x07
+        if field == 0:
+            raise _MalformedWire("field number 0")
+        if field != _DATA_XEDDSA_SIGNATURE_FIELD:
+            pos = _skip_wire_value(data, pos, wire_type)
+            continue
+        if wire_type != _WIRE_LEN or found is not None:
+            raise _MalformedWire("signature field has the wrong wire type or is repeated")
+        length, start = _read_varint(data, pos)
+        pos = start + length
+        if pos > len(data):
+            raise _MalformedWire("signature runs past the end of the message")
+        found = data[start:pos]
+    return found
+
+
+def xeddsa_signature_from_wire(data: bytes) -> bytes | None:
+    """The 64-byte signature carried by serialized ``Data``; None fails closed.
+
+    meshtastic 2.7.11 has no ``Data.xeddsa_signature``, so the field (number
+    10) survives only as an unknown field. ``MessageToDict`` drops those, which
+    is why the decoded dict never carries it. Malformed bytes, a wrong wire
+    type, a repeated field, and any length other than 64 all return None.
+    """
+    try:
+        signature = _scan_signature_field(data)
+    except _MalformedWire:
+        return None
+    if signature is None or len(signature) != _XEDDSA_SIGNATURE_LEN:
+        return None
+    return signature
+
+
+def _raw_data_wire(raw: Any) -> bytes | None:
+    """Serialized ``Data`` of the protobuf ``MeshPacket`` the library attaches as ``raw``."""
+    serialize = getattr(getattr(raw, "decoded", None), "SerializeToString", None)
+    if not callable(serialize):
+        return None
+    try:
+        wire = serialize()
+    except Exception:  # any failure to read the packet means no proof
+        return None
+    return wire if isinstance(wire, bytes) else None
+
+
 def _packet_signature(packet: Any) -> bytes | None:
+    """The signature to verify, or None (which fails closed).
+
+    A real library packet carries the protobuf as ``raw``; its wire bytes are
+    then the only source, and a signature in the decoded dict must agree with
+    them. Without ``raw`` (mock/test envelopes, or a library that decodes the
+    field itself) the decoded dict is used.
+    """
     decoded = _packet_get(packet, "decoded")
     if not isinstance(decoded, dict):
         return None
-    for key in ("xeddsaSignature", "xeddsa_signature"):
-        if key in decoded:
-            return _decode_fixed_bytes(decoded[key], _XEDDSA_SIGNATURE_LEN)
-    return None
+    claimed = [
+        _decode_fixed_bytes(decoded[key], _XEDDSA_SIGNATURE_LEN)
+        for key in ("xeddsaSignature", "xeddsa_signature")
+        if key in decoded
+    ]
+    if any(value is None for value in claimed) or len(set(claimed)) > 1:
+        return None
+    raw = _packet_get(packet, "raw")
+    if raw is None:
+        return claimed[0] if claimed else None
+    wire = _raw_data_wire(raw)
+    signature = xeddsa_signature_from_wire(wire) if wire is not None else None
+    if signature is None or (claimed and claimed[0] != signature):
+        return None
+    return signature
 
 
 def _xeddsa_signature_verifies(packet: Any, sender: str, public_key: bytes) -> bool:
