@@ -190,6 +190,28 @@ class TestOpenCodeReviewLeastPrivilege(unittest.TestCase):
         self.assertRegex(text, r"(?i)diff[\s\S]{0,40}untrusted")
 
 
+class TestCleanVmSetupFollowsCi(unittest.TestCase):
+    """A clean machine has no ~/.hermes checkout. setup-dev.sh must install
+    the CI pin (read from ci.yml, not a second hardcoded SHA) into the uv
+    .venv using the same requirement files CI installs."""
+
+    def test_setup_script_reads_ci_pin_and_requirement_files(self):
+        script = (REPO_ROOT / "scripts" / "setup-dev.sh").read_text(encoding="utf-8")
+        self.assertIn(".github/workflows/ci.yml", script)
+        self.assertIn("NousResearch/hermes-agent", script)
+        self.assertIn("uv pip install", script)
+        self.assertIn("-r requirements.txt", script)
+        self.assertIn("-r requirements-dev.txt", script)
+        self.assertIn("--python 3.11", script)
+        pin = re.search(
+            r"repository:\s*NousResearch/hermes-agent\b[\s\S]{0,500}?ref:\s*([0-9a-f]{40})",
+            _workflow_text("ci.yml"),
+        )
+        self.assertIsNotNone(pin)
+        # A copied SHA would drift from ci.yml the next time the pin moves.
+        self.assertNotIn(pin.group(1), script)
+
+
 class TestEnvVarsDocumentedInReadme(unittest.TestCase):
     """Review finding #6: every MESHTASTIC_* env read in a source module must
     appear in README.md's env documentation."""
