@@ -215,6 +215,9 @@ class TestCleanVmSetupFollowsCi(unittest.TestCase):
         # Hermes 1.0 gates every dependency on python_version >= '3.14', so CI
         # and the clean-machine script must both run 3.14 or `gateway.*` does
         # not import. 2e0157d is the peeled commit of tag v1.0.0.
+        # The hardcoded SHA is intentional: it records the pin we chose. Bumping
+        # Hermes means updating ci.yml AND this expectation together; do not
+        # loosen the assertion to make a bump pass.
         ci = _workflow_text("ci.yml")
         pin = re.search(
             r"repository:\s*NousResearch/hermes-agent\b[\s\S]{0,500}?ref:\s*([0-9a-f]{40})", ci
@@ -226,7 +229,28 @@ class TestCleanVmSetupFollowsCi(unittest.TestCase):
                 self.assertIn('python-version: "3.14"', _workflow_text(name))
         script = (REPO_ROOT / "scripts" / "setup-dev.sh").read_text(encoding="utf-8")
         self.assertIn("uv python install 3.14", script)
-        self.assertNotIn("3.11", script)
+        self.assertIn("uv venv --allow-existing --python 3.14 .venv", script)
+        self.assertIn("uv venv --clear --python 3.14 .venv", script)
+
+    def test_hermes_install_runs_uv_from_the_checkout(self):
+        # Hermes' Pillow override lives in its own [tool.uv], which only applies
+        # when uv runs from the checkout. `pip install -e _deps/hermes-agent`
+        # (or uv from outside) fails with ResolutionImpossible.
+        script = (REPO_ROOT / "scripts" / "setup-dev.sh").read_text(encoding="utf-8")
+        self.assertIn('(cd "${DEST}" && uv pip install', script)
+        self.assertIn(" -e .)", script)
+        workflows = {name: _workflow_text(name) for name in ("ci.yml", "hermes-drift.yml")}
+        workflows["setup-dev.sh"] = script
+        for name, text in workflows.items():
+            with self.subTest(file=name):
+                self.assertNotRegex(text, r"pip install[^\n]*-e\s+(\./)?_deps/hermes-agent")
+                self.assertNotRegex(text, r'pip install[^\n]*-e\s+"?\$\{DEST\}')
+        for name in ("ci.yml", "hermes-drift.yml"):
+            with self.subTest(workflow=name):
+                self.assertIn(
+                    "(cd _deps/hermes-agent && uv pip install --system -e .)",
+                    workflows[name],
+                )
 
 
 class TestEnvVarsDocumentedInReadme(unittest.TestCase):

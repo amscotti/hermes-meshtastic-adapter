@@ -49,6 +49,8 @@ jobs:
           # resolve the browser-harness/Pillow conflict, so install from the
           # Hermes directory with uv (the same call scripts/setup-dev.sh makes).
           (cd _deps/hermes-agent && uv pip install --system -e .)
+          # Mixed uv-then-pip is intentional: the repo requirements are pinned in
+          # lockstep with Hermes (ruamel.yaml), so pip is a no-op on Hermes' set.
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Check formatting

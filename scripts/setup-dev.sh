@@ -95,7 +95,7 @@ if ! git -C "${DEST}" cat-file -e "${PIN}^{commit}" 2>/dev/null; then
 fi
 git -C "${DEST}" checkout --detach "${PIN}"
 
-# Same packages CI installs (`pip install -e` hermes, then both requirement
+# Same packages CI installs (editable hermes via uv, then both requirement
 # files). uv pip targets the repo .venv; there is no second dependency set.
 # Hermes carries its Pillow override in its own [tool.uv], which uv reads only
 # from the project directory, so the editable install runs from the checkout.

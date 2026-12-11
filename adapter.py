@@ -164,10 +164,14 @@ class MeshtasticAdapter(BasePlatformAdapter):
     # pairing with edit_message is documented on edit_message itself.
     SUPPORTS_MESSAGE_EDITING = False
 
-    # Hermes' post-restart auto-resume asks "session restored, what next?" on
-    # interactive platforms (BasePlatformAdapter.interactive_resume defaults to
-    # True). That prompt would cost LoRa airtime for every resumed session, so
-    # opt out and let the gateway resume the interrupted task silently.
+    # Hermes' post-restart auto-resume (gateway/run_turn_runner.py) reads this
+    # with getattr(adapter, "interactive_resume", True). BasePlatformAdapter
+    # declares it only as a class default of True and never assigns it in
+    # __init__, so this class attribute is what that getattr sees. In Hermes
+    # v1.0.0 the interactive path already continues the interrupted task; False
+    # drops the optional "session restored" mention and, for a tool call whose
+    # effect cannot be verified, makes the agent report the step as unverified
+    # instead of asking the user a question over LoRa.
     interactive_resume = False
 
     # Upper bound on retained ACK/NACK bookkeeping records to avoid unbounded
