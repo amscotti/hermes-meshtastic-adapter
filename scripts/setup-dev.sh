@@ -73,13 +73,14 @@ fi
 uv python install 3.11
 
 venv_python=".venv/bin/python"
-if [[ -x "${venv_python}" ]]; then
-  venv_minor="$("${venv_python}" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')"
-  if [[ "${venv_minor}" != "3.11" ]]; then
-    uv venv --clear --python 3.11 .venv
-  else
-    uv venv --allow-existing --python 3.11 .venv
-  fi
+# The probe is inside the if condition so a missing or broken interpreter
+# fails the condition under set -e instead of aborting before --clear.
+if [[ -x "${venv_python}" ]] \
+  && venv_minor="$("${venv_python}" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" \
+  && [[ "${venv_minor}" == "3.11" ]]; then
+  uv venv --allow-existing --python 3.11 .venv
+elif [[ -e .venv ]]; then
+  uv venv --clear --python 3.11 .venv
 else
   uv venv --python 3.11 .venv
 fi
