@@ -43,7 +43,10 @@ Three constraints shape almost every design choice:
    text also needs an XEdDSA signature checked against the public key the
    operator configured for that node (`MESHTASTIC_CHANNEL_NODE_KEYS`).
    The channel PSK does not authenticate `from`. A key learned from NodeInfo
-   or the node database is not that proof.
+   or the node database is not that proof. meshtastic 2.7.11 has no
+   `Data.xeddsa_signature`, so the signature is read from the unknown field 10
+   of `packet["raw"].decoded` (`inbound.xeddsa_signature_from_wire`), never
+   from the decoded dict alone.
 
 Secondary constraints that still drive features:
 
@@ -149,7 +152,7 @@ Flat layout, dual-loadable. Names matter more than sizes.
 | Module | Role when extending the system |
 | --- | --- |
 | **`adapter.py`** | Orchestrator only. Wire Hermes APIs to siblings; own loops and lifecycle; do not re-absorb domain policy. |
-| **`inbound.py`** | Receive pipeline (`InboundProcessor`): normalize envelope, classify portnum, freshness, telemetry/position routing, TEXT authz pre-check → `InboundResult`. New portnums and receive stages land here with constructor DI. |
+| **`inbound.py`** | Receive pipeline (`InboundProcessor`): normalize envelope, classify portnum, freshness, telemetry/position routing, TEXT authz pre-check (channel XEdDSA: signing buffer, wire parse of Data field 10, key config) → `InboundResult`. New portnums and receive stages land here with constructor DI. |
 | **`ack_state.py`** | ACK/NACK state machine (`AckTracker`): pending waiters, real vs implicit ACK, pubsub upgrade, pruning. Magic callback name `onAckNak`. Extend pure helpers before growing the tracker’s adapter surface. |
 | **`send_path.py`** | Pure outbound *decisions*: retries, pacing, transport-error mapping, ACK-outcome classification, chat-id → DM/channel targets, tool-progress chrome classification. Keep adapter-free. |
 | **`solicited.py`** | Response-waiter registry for the three transmit tools. Inject normalize / interfaces / executor / link-lost; never import the adapter. |
