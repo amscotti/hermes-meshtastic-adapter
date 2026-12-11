@@ -323,6 +323,11 @@ class TestSendPath(unittest.IsolatedAsyncioTestCase):
         """The adapter chunks in send(), so the gateway must not truncate payloads."""
         self.assertTrue(self.adapter.splits_long_messages)
 
+    def test_opts_out_of_interactive_resume(self):
+        """Hermes reads interactive_resume via getattr on the delivery adapter."""
+        self.assertIs(MeshtasticAdapter.interactive_resume, False)
+        self.assertIs(self.adapter.interactive_resume, False)
+
     async def test_send_without_queueing_fails_when_disconnected(self):
         """Verify cron-style sends do not silently queue on disconnected adapters."""
         adapter = MeshtasticAdapter(self.config)

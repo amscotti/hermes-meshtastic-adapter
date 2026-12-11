@@ -202,7 +202,7 @@ class TestCleanVmSetupFollowsCi(unittest.TestCase):
         self.assertIn("uv pip install", script)
         self.assertIn("-r requirements.txt", script)
         self.assertIn("-r requirements-dev.txt", script)
-        self.assertIn("--python 3.11", script)
+        self.assertIn("--python 3.14", script)
         pin = re.search(
             r"repository:\s*NousResearch/hermes-agent\b[\s\S]{0,500}?ref:\s*([0-9a-f]{40})",
             _workflow_text("ci.yml"),
@@ -210,6 +210,23 @@ class TestCleanVmSetupFollowsCi(unittest.TestCase):
         self.assertIsNotNone(pin)
         # A copied SHA would drift from ci.yml the next time the pin moves.
         self.assertNotIn(pin.group(1), script)
+
+    def test_ci_pins_hermes_v1_0_0_on_python_3_14(self):
+        # Hermes 1.0 gates every dependency on python_version >= '3.14', so CI
+        # and the clean-machine script must both run 3.14 or `gateway.*` does
+        # not import. 2e0157d is the peeled commit of tag v1.0.0.
+        ci = _workflow_text("ci.yml")
+        pin = re.search(
+            r"repository:\s*NousResearch/hermes-agent\b[\s\S]{0,500}?ref:\s*([0-9a-f]{40})", ci
+        )
+        self.assertIsNotNone(pin)
+        self.assertEqual(pin.group(1), "2e0157dd930767521e3f9ed1a7f61a7b59a0576d")
+        for name in ("ci.yml", "hermes-drift.yml"):
+            with self.subTest(workflow=name):
+                self.assertIn('python-version: "3.14"', _workflow_text(name))
+        script = (REPO_ROOT / "scripts" / "setup-dev.sh").read_text(encoding="utf-8")
+        self.assertIn("uv python install 3.14", script)
+        self.assertNotIn("3.11", script)
 
 
 class TestEnvVarsDocumentedInReadme(unittest.TestCase):

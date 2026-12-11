@@ -30,13 +30,15 @@ freshness, delivery gotchas). Do not grow `adapter.py` with new domain logic.
   process on connect (`MESHTASTIC_AUTOINSTALL=0` disables); for diagnosis,
   a real connection logs `SerialInterface(...)`, a missing library now raises
   instead of silently using the mock.
-- **CI's Python 3.11 Hermes install ships zero Hermes deps** (upstream gates
-  them all on `python_version >= '3.14'`), so `requirements-dev.txt` carries
-  `ruamel.yaml` for the `gateway.*` import surface the adapter/tests use.
-  If drift CI fails with `ModuleNotFoundError` for another Hermes dep, add
-  it there too — a clean-room venv + `pip install -e _deps/hermes-agent`
-  reproduces drift exactly (2026-09-28: `gateway.config` → `hermes_yaml`
-  → `ruamel`, issue #42).
+- **CI runs Python 3.14 against Hermes v1.0.0** (`ci.yml` pin
+  `2e0157dd930767521e3f9ed1a7f61a7b59a0576d`). Upstream gates every Hermes
+  dependency on `python_version >= '3.14'`, so on older Pythons `gateway.*`
+  does not import. Hermes' Pillow override lives in its own `[tool.uv]`, which
+  pip ignores, so install it with `(cd _deps/hermes-agent && uv pip install -e .)`
+  (CI adds `--system`), never `pip install -e _deps/hermes-agent` — that fails
+  with `ResolutionImpossible` on browser-harness vs Pillow. `requirements-dev.txt`
+  still pins `ruamel.yaml` for venvs that only put a Hermes checkout on
+  `sys.path`.
 
 ## Commands (run with `.venv/bin/python`)
 

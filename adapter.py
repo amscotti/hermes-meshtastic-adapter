@@ -164,6 +164,12 @@ class MeshtasticAdapter(BasePlatformAdapter):
     # pairing with edit_message is documented on edit_message itself.
     SUPPORTS_MESSAGE_EDITING = False
 
+    # Hermes' post-restart auto-resume asks "session restored, what next?" on
+    # interactive platforms (BasePlatformAdapter.interactive_resume defaults to
+    # True). That prompt would cost LoRa airtime for every resumed session, so
+    # opt out and let the gateway resume the interrupted task silently.
+    interactive_resume = False
+
     # Upper bound on retained ACK/NACK bookkeeping records to avoid unbounded
     # memory growth on a long-running gateway. Oldest non-pending records evict
     # first. Aliases ack_state.ACK_RECORD_LIMIT (single source of truth); kept as

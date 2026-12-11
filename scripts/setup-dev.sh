@@ -3,7 +3,7 @@
 # no Meshtastic radio, serial device, or BLE adapter).
 #
 # Installs the same things CI does (.github/workflows/ci.yml):
-#   Python 3.11, NousResearch/hermes-agent at the commit that workflow pins,
+#   Python 3.14, NousResearch/hermes-agent at the commit that workflow pins,
 #   then that checkout editable plus requirements.txt and requirements-dev.txt.
 # Dev tools land in the repo uv .venv. The Hermes pin is read from ci.yml
 # so this script does not carry a second copy of the commit.
@@ -70,19 +70,19 @@ if ! command -v uv >/dev/null 2>&1; then
   exit 1
 fi
 
-uv python install 3.11
+uv python install 3.14
 
 venv_python=".venv/bin/python"
 # The probe is inside the if condition so a missing or broken interpreter
 # fails the condition under set -e instead of aborting before --clear.
 if [[ -x "${venv_python}" ]] \
   && venv_minor="$("${venv_python}" -c 'import sys; print(f"{sys.version_info[0]}.{sys.version_info[1]}")')" \
-  && [[ "${venv_minor}" == "3.11" ]]; then
-  uv venv --allow-existing --python 3.11 .venv
+  && [[ "${venv_minor}" == "3.14" ]]; then
+  uv venv --allow-existing --python 3.14 .venv
 elif [[ -e .venv ]]; then
-  uv venv --clear --python 3.11 .venv
+  uv venv --clear --python 3.14 .venv
 else
-  uv venv --python 3.11 .venv
+  uv venv --python 3.14 .venv
 fi
 
 DEST="_deps/hermes-agent"
@@ -97,7 +97,9 @@ git -C "${DEST}" checkout --detach "${PIN}"
 
 # Same packages CI installs (`pip install -e` hermes, then both requirement
 # files). uv pip targets the repo .venv; there is no second dependency set.
-uv pip install --python .venv/bin/python -e "${DEST}"
+# Hermes carries its Pillow override in its own [tool.uv], which uv reads only
+# from the project directory, so the editable install runs from the checkout.
+(cd "${DEST}" && uv pip install --python "${ROOT}/.venv/bin/python" -e .)
 uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt
 
 echo
