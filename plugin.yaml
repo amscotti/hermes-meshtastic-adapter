@@ -45,8 +45,12 @@ optional_env:
     prompt: "Allow all users? (true/false)"
     password: false
   - name: MESHTASTIC_ALLOW_CHANNELS
-    description: "Answer channel/broadcast messages, not just DMs (true/false, default: false)"
+    description: "Answer channel/broadcast messages, not just DMs (true/false, default: false). Channel text also needs MESHTASTIC_CHANNEL_NODE_KEYS."
     prompt: "Answer channels too? (true/false)"
+    password: false
+  - name: MESHTASTIC_CHANNEL_NODE_KEYS
+    description: "Comma-separated !node=<32-byte X25519 public key> entries (hex or base64). Channel text is bridged only when an XEdDSA signature verifies against the key configured for that node. A key learned from the mesh is not used. Unset drops every channel message."
+    prompt: "Channel node public keys"
     password: false
   - name: MESHTASTIC_HOME_CHANNEL
     description: "Default channel or node ID for cron/notification delivery (e.g. meshtastic:channel:0)"

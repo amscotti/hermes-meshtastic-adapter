@@ -1,3 +1,4 @@
+cryptography>=42.0.0
 meshtastic>=2.7.10,<2.8
 pyserial>=3.5
 pypubsub>=4.0.3

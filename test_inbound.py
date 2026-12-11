@@ -13,6 +13,7 @@ import asyncio
 import json
 import os
 import sqlite3
+import struct
 import sys
 import tempfile
 import threading
@@ -64,10 +65,14 @@ import telemetry_db
 from adapter import MeshtasticAdapter
 from inbound import (
     InboundProcessor,
+    _curve25519_to_ed25519_public,
     _packet_fingerprint,
+    _xeddsa_signing_buffer,
     build_packet_context,
     canonicalize_to_id,
     channel_field,
+    channel_node_keys,
+    channel_sender_verified,
     classify_portnum,
     enqueue_incoming,
     event_timestamp,
@@ -123,6 +128,58 @@ _BLANK_ENV = {
     "MESHTASTIC_FORWARD_UNKNOWN": "",
     "MESHTASTIC_FORWARD_TO": "",
 }
+
+
+def _ed_public_to_curve(ed_public: bytes) -> bytes:
+    """Inverse of the firmware X25519→Ed25519 map, for test keypairs only."""
+    prime = 2**255 - 19
+    y = int.from_bytes(ed_public, "little") & ((1 << 255) - 1)
+    inv = pow((1 - y) % prime, prime - 2, prime)
+    u = ((1 + y) * inv) % prime
+    raw = bytearray(u.to_bytes(32, "little"))
+    raw[31] &= 0x7F
+    return bytes(raw)
+
+
+def _ed25519_with_curve_public():
+    """An Ed25519 signer whose public key has a cleared sign bit, plus the X25519 u."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+    for _ in range(32):
+        private = Ed25519PrivateKey.generate()
+        ed_public = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+        if ed_public[31] & 0x80:
+            continue
+        curve = _ed_public_to_curve(ed_public)
+        if _curve25519_to_ed25519_public(curve) == ed_public:
+            return private, curve
+    raise AssertionError("could not generate an XEdDSA-normalized key")
+
+
+def _channel_text_packet(payload: bytes, packet_id: int) -> dict:
+    return {
+        "from": 0xAB12CD34,
+        "fromId": "!ab12cd34",
+        "to": 0xFFFFFFFF,
+        "toId": "^all",
+        "id": packet_id,
+        "channel": 0,
+        "decoded": {"portnum": "TEXT_MESSAGE_APP", "payload": payload},
+    }
+
+
+def _sign_channel_packet(packet: dict, sender: str = "!ab12cd34") -> bytes:
+    """Sign ``packet`` and return the X25519 public key that verifies it."""
+    private, curve = _ed25519_with_curve_public()
+    packet["decoded"]["xeddsaSignature"] = private.sign(_xeddsa_signing_buffer(packet, sender))
+    return curve
+
+
+def _bind_configured_channel_key(adapter, packet: dict, sender: str = "!ab12cd34") -> bytes:
+    curve = _sign_channel_packet(packet, sender)
+    adapter._channel_node_keys = {sender: curve}
+    return curve
 
 
 def _backdate_signal(node_id: str, when: float) -> None:
@@ -301,7 +358,8 @@ class TestReceivePath(unittest.IsolatedAsyncioTestCase):
     async def test_inbound_channel_scoping(self):
         """Test broadcasts create shared channel sessions (when channels enabled)."""
         self.adapter.allow_channels = True  # channels are opt-in
-        # Simulated Broadcast Packet
+        # Simulated Broadcast Packet. Channel text needs a signature against
+        # the operator's key; unsigned channel text is covered separately.
         packet = {
             "fromId": "!ab12cd34",
             "toId": "^all",
@@ -314,6 +372,7 @@ class TestReceivePath(unittest.IsolatedAsyncioTestCase):
             "rxRssi": -101,
             "id": 67890,
         }
+        _bind_configured_channel_key(self.adapter, packet)
 
         # Trigger inbound handler
         self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
@@ -357,6 +416,7 @@ class TestReceivePath(unittest.IsolatedAsyncioTestCase):
             "decoded": {"portnum": "TEXT_MESSAGE_APP", "payload": b"channel hello"},
             "id": 4242,
         }
+        _bind_configured_channel_key(self.adapter, packet)
         self.adapter._on_receive(packet, iface)
         await self._poll_handle_message_calls(1)
 
@@ -390,6 +450,111 @@ class TestReceivePath(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.adapter.handle_message.call_args[0][0].source.chat_id, "meshtastic:!ab12cd34"
         )
+
+    async def test_dm_without_signature_still_bridges_when_channels_on(self):
+        """DMs from an allowlisted node do not need PKI or an XEdDSA signature."""
+        self.adapter.allow_channels = True
+        packet = {
+            "fromId": "!ab12cd34",
+            "toId": "!da1b1613",
+            "decoded": {"portnum": "TEXT_MESSAGE_APP", "payload": b"direct hi"},
+            "id": 5152,
+        }
+        self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
+        await self._poll_handle_message_calls(1)
+        self.assertEqual(
+            self.adapter.handle_message.call_args[0][0].source.chat_id, "meshtastic:!ab12cd34"
+        )
+
+    async def test_unsigned_channel_not_bridged_when_channels_enabled(self):
+        """A channel PSK packet that claims an allowlisted id is not the user."""
+        self.adapter.allow_channels = True
+        packet = {
+            "fromId": "!ab12cd34",
+            "toId": "^all",
+            "channel": 0,
+            "decoded": {"portnum": "TEXT_MESSAGE_APP", "payload": b"spoofed channel"},
+            "id": 5153,
+            "rxTime": int(time.time()),
+            "rxSnr": 4.0,
+        }
+        iface = self.adapter.get_interfaces()[0]
+        self.adapter._on_receive(packet, iface)
+        await self._assert_handle_message_never_called()
+        # Pre-auth freshness still ran. The drop is only the text bridge.
+        self.assertIsNotNone(self.adapter.get_observed_node("!ab12cd34").get("last_heard"))
+
+    async def test_channel_pki_flag_does_not_bridge(self):
+        """pkiEncrypted is not a channel proof, on the envelope or in the payload."""
+        self.adapter.allow_channels = True
+        packet = {
+            "fromId": "!ab12cd34",
+            "toId": "^all",
+            "pkiEncrypted": True,
+            "decoded": {
+                "portnum": "TEXT_MESSAGE_APP",
+                "payload": b"not really pki",
+                "pkiEncrypted": True,
+            },
+            "id": 5154,
+        }
+        self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
+        await self._assert_handle_message_never_called()
+
+    async def test_channel_dropped_by_default_even_when_signature_verifies(self):
+        """The channels-off default still wins over a configured-key signature."""
+        self.assertFalse(self.adapter.allow_channels)
+        packet = _channel_text_packet(b"hi channel", 5155)
+        _bind_configured_channel_key(self.adapter, packet)
+        self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
+        await self._assert_handle_message_never_called()
+
+    async def test_configured_key_authorizes_channel_text(self):
+        """An XEdDSA signature against the operator's key bridges channel text."""
+        self.adapter.allow_channels = True
+        iface = self.adapter.get_interfaces()[0]
+        packet = _channel_text_packet(b"signed hello", packet_id=5156)
+        _bind_configured_channel_key(self.adapter, packet)
+        # A node-DB key and a packet key are not what the gate verifies.
+        iface.nodes["!ab12cd34"]["user"]["publicKey"] = b"\x22" * 32
+        packet["publicKey"] = b"\x11" * 32
+        self.adapter._on_receive(packet, iface)
+        await self._poll_handle_message_calls(1)
+        event = self.adapter.handle_message.call_args[0][0]
+        self.assertEqual(event.text, "signed hello")
+        self.assertEqual(event.source.user_id, "!ab12cd34")
+        self.assertEqual(event.source.chat_type, "group")
+
+    async def test_missing_configured_key_drops_channel_text(self):
+        """A valid signature with no operator key for that node is dropped."""
+        self.adapter.allow_channels = True
+        packet = _channel_text_packet(b"signed but unconfigured", packet_id=5157)
+        _sign_channel_packet(packet)
+        self.assertEqual(self.adapter._channel_node_keys, {})
+        self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
+        await self._assert_handle_message_never_called()
+
+    async def test_poisoned_node_db_key_does_not_authorize(self):
+        """A NodeInfo-planted public key does not authorize channel text."""
+        self.adapter.allow_channels = True
+        iface = self.adapter.get_interfaces()[0]
+        packet = _channel_text_packet(b"poisoned", packet_id=5158)
+        planted = _sign_channel_packet(packet)
+        iface.nodes["!ab12cd34"]["user"]["publicKey"] = planted
+        packet["publicKey"] = planted
+        self.adapter._channel_node_keys = {}
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {}))
+        self.adapter._on_receive(packet, iface)
+        await self._assert_handle_message_never_called()
+
+    async def test_channel_bad_signature_not_bridged(self):
+        self.adapter.allow_channels = True
+        packet = _channel_text_packet(b"tampered", packet_id=5159)
+        curve = _sign_channel_packet(packet)
+        packet["decoded"]["xeddsaSignature"] = b"\x00" * 64
+        self.adapter._channel_node_keys = {"!ab12cd34": curve}
+        self.adapter._on_receive(packet, self.adapter.get_interfaces()[0])
+        await self._assert_handle_message_never_called()
 
     def _owner_dm(self, text: str) -> dict:
         return {
@@ -2573,3 +2738,77 @@ class TestTelemetryDbGuards(unittest.TestCase):
         ):
             telemetry_db.maybe_prune()
         mock_prune.assert_called_once()
+
+
+class TestChannelSenderVerified(unittest.TestCase):
+    """Channel text identity: an operator-configured key, not the node database."""
+
+    def test_signing_buffer_matches_firmware_layout(self) -> None:
+        payload = b"hi"
+        packet = _channel_text_packet(payload, packet_id=7)
+        packet["decoded"]["requestId"] = 3
+        packet["decoded"]["replyId"] = 4
+        packet["decoded"]["emoji"] = 5
+        packet["decoded"]["bitfield"] = 9
+        packet["decoded"]["wantResponse"] = True
+        buf = _xeddsa_signing_buffer(packet, "!ab12cd34")
+        expected = (
+            bytes([0x01])
+            + struct.pack("<8I", 0xAB12CD34, 7, 0xFFFFFFFF, 1, 3, 4, 5, 9)
+            + bytes([0x03])
+            + payload
+        )
+        self.assertEqual(buf, expected)
+
+    def test_pki_flag_does_not_authorize(self) -> None:
+        """A PKI flag without a signature against the configured key does not pass."""
+        packet = _channel_text_packet(b"x", 1)
+        packet["pkiEncrypted"] = True
+        curve = _ed25519_with_curve_public()[1]
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {}))
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {"!ab12cd34": curve}))
+
+    def test_xeddsa_signed_flag_is_not_verification(self) -> None:
+        packet = _channel_text_packet(b"x", 1)
+        packet["xeddsaSigned"] = True
+        curve = _ed25519_with_curve_public()[1]
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {"!ab12cd34": curve}))
+
+    def test_from_mismatch_is_not_a_signature(self) -> None:
+        packet = _channel_text_packet(b"x", 1)
+        curve = _sign_channel_packet(packet)
+        packet["from"] = 0x00ABCDEF
+        packet["fromId"] = "!00abcdef"
+        self.assertIsNone(_xeddsa_signing_buffer(packet, "!ab12cd34"))
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {"!ab12cd34": curve}))
+
+    def test_valid_signature_fails_after_payload_tamper(self) -> None:
+        packet = _channel_text_packet(b"hello", 11)
+        curve = _sign_channel_packet(packet)
+        keys = {"!ab12cd34": curve}
+        self.assertTrue(channel_sender_verified(packet, "!ab12cd34", keys))
+        packet["decoded"]["payload"] = b"hellp"
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", keys))
+
+    def test_configured_key_accepts_and_missing_key_drops(self) -> None:
+        packet = _channel_text_packet(b"hello", 12)
+        curve = _sign_channel_packet(packet)
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {}))
+        self.assertTrue(channel_sender_verified(packet, "!ab12cd34", {"!ab12cd34": curve}))
+        other = _ed25519_with_curve_public()[1]
+        self.assertFalse(channel_sender_verified(packet, "!ab12cd34", {"!ab12cd34": other}))
+
+    def test_channel_node_keys_parse_env_and_extra(self) -> None:
+        import base64
+
+        first = bytes(range(32))
+        second = bytes(range(32, 64))
+        raw = f"!AB12CD34={first.hex()}, da1b1613={base64.b64encode(second).decode()},bogus"
+        parsed = channel_node_keys(
+            {"MESHTASTIC_CHANNEL_NODE_KEYS": raw},
+            {"channel_node_keys": {"!ab12cd34": b"\x03" * 32}},
+        )
+        self.assertEqual(parsed, {"!ab12cd34": first, "!da1b1613": second})
+        from_extra = channel_node_keys({}, {"channel_node_keys": {"ab12cd34": first.hex()}})
+        self.assertEqual(from_extra, {"!ab12cd34": first})
+        self.assertEqual(channel_node_keys({}, {}), {})
