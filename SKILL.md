@@ -35,7 +35,8 @@ Configure the adapter via your `config.yaml` or directly using these environment
 | `MESHTASTIC_ALLOWED_NODES` | List | Comma-separated list of permitted node IDs (e.g., `!da1b1613`). | None |
 | `MESHTASTIC_ALLOWED_USERS` | List | Legacy alias for `MESHTASTIC_ALLOWED_NODES`. | None |
 | `MESHTASTIC_ALLOW_ALL_USERS`| Boolean| If set to `true`, permits any node in the mesh to interact with Hermes. | `false` |
-| `MESHTASTIC_ALLOW_CHANNELS` | Boolean| If `true`, the agent also answers channel/broadcast messages (replies into the shared channel). Off by default so only DMs are answered. When enabled, channel text still requires PKI encryption or a verified XEdDSA signature; the channel PSK does not authenticate the sender. | `false` |
+| `MESHTASTIC_ALLOW_CHANNELS` | Boolean| If `true`, the agent also answers channel/broadcast messages (replies into the shared channel). Off by default so only DMs are answered. When enabled, channel text still requires an XEdDSA signature against `MESHTASTIC_CHANNEL_NODE_KEYS`. | `false` |
+| `MESHTASTIC_CHANNEL_NODE_KEYS` | List | Comma-separated `!node=<32-byte X25519 public key>` (hex or base64). Channel text is accepted only when the signature matches the key configured for that node. A NodeInfo or node-database key is not used. | Empty |
 | `MESHTASTIC_HOME_CHANNEL` | String | Default delivery target for automated cron jobs (e.g. `meshtastic:!da1b1613` or `meshtastic:channel:0`). Bare node/`channel:N` values are auto-prefixed. | Empty |
 | `MESHTASTIC_CHUNK_BYTES` | Integer | Max UTF-8 bytes per outbound LoRa chunk. Clamped to `[30, 233]`. | `170` |
 | `MESHTASTIC_CHUNK_DELAY` | Float | Delay in seconds between chunk sends. | `4.0` |
@@ -62,7 +63,7 @@ Scoping works identically to Telegram's chat partition rules:
 2. **Channel Broadcasts**:
    * Map to shared group chat session keys in the format `meshtastic:channel:<channel_index_or_name>` (e.g., `meshtastic:channel:0`).
    * All messages shared on the channel are viewed and replied to within a shared session.
-   * Bridging is **opt-in** via `MESHTASTIC_ALLOW_CHANNELS` (DMs only by default). Enabled channels still require a PKI-encrypted packet or a verified XEdDSA signature.
+   * Bridging is **opt-in** via `MESHTASTIC_ALLOW_CHANNELS` (DMs only by default). Enabled channels still require an XEdDSA signature against the operator key in `MESHTASTIC_CHANNEL_NODE_KEYS`.
 
 ---
 

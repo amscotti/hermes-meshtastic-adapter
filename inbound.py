@@ -11,7 +11,7 @@ decisions that used to live inline in that method:
 - self-echo filtering,
 - observability routing (signal / telemetry / position persistence),
 - the authz pre-check that guards the only attacker-controlled path (text),
-  including the channel-identity check (PKI or a verified XEdDSA signature),
+  including the channel-identity check (XEdDSA against an operator key),
 - text extraction and the metadata / message-id / timestamp decisions.
 
 Everything here is synchronous by design: it runs on the platform loop inside
@@ -31,7 +31,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol
@@ -74,9 +74,8 @@ _RX_TIME_FLOOR = datetime(2020, 1, 1)
 _NODE_ID_MAX_LEN = 32
 
 # Envelope keys surfaced in the packet metadata block.
-# ``pkiEncrypted`` is also an auth input for channel text
-# (``channel_sender_verified``). It is the local radio's attestation that it
-# decrypted the packet under PKI, read from the envelope — not from ``decoded``.
+# ``pkiEncrypted`` is diagnostic only. Firmware sets it after PKI decrypt of
+# a direct message, so it is not proof for channel text.
 _METADATA_KEYS = (
     "id",
     "rxTime",
@@ -423,28 +422,14 @@ def _decode_fixed_bytes(value: Any, length: int) -> bytes | None:
     return None
 
 
-def _stored_node_public_key(interface: Any, sender: str) -> bytes | None:
-    """X25519 public key already stored for ``sender``.
-
-    The packet's own ``publicKey`` is ignored: the sender chose that key, so
-    it cannot prove the allowlisted id.
-    """
-    nodes = getattr(interface, "nodes", None)
-    if not isinstance(nodes, dict):
+def _canonical_node_id(node_id: Any) -> str | None:
+    """``!`` plus 8 lowercase hex, or None when ``node_id`` is not that shape."""
+    if not isinstance(node_id, str):
         return None
-    node = nodes.get(sender)
-    if not isinstance(node, dict):
+    num = _node_num_from_id(node_id)
+    if num is None:
         return None
-    user = node.get("user")
-    if not isinstance(user, dict):
-        return None
-    for key in ("publicKey", "public_key"):
-        if key not in user:
-            continue
-        decoded = _decode_fixed_bytes(user[key], _CURVE25519_KEY_LEN)
-        if decoded is not None:
-            return decoded
-    return None
+    return f"!{num:08x}"
 
 
 def _portnum_u32(value: Any) -> int | None:
@@ -612,35 +597,86 @@ def _xeddsa_signature_verifies(packet: Any, sender: str, public_key: bytes) -> b
     return _ed25519_verify(ed_public, signature, message)
 
 
-def _radio_pki_encrypted(packet: Any) -> bool:
-    """True when the local radio, not a relayed MeshPacket publisher, set PKI.
+def _channel_key_pair(node_raw: Any, key_raw: Any) -> tuple[str, bytes] | None:
+    node_id = _canonical_node_id(node_raw)
+    key = _decode_fixed_bytes(key_raw, _CURVE25519_KEY_LEN)
+    if node_id is None or key is None:
+        return None
+    return node_id, key
 
-    ``pkiEncrypted`` is the radio's attestation that it decrypted this packet
-    under PKI. MQTT downlink (and some client APIs) carry a whole MeshPacket,
-    so a publisher can set the flag. ``viaMqtt`` means that attestation is
-    not the local radio's.
+
+def _channel_keys_from_string(raw: str) -> dict[str, bytes]:
+    keys: dict[str, bytes] = {}
+    for part in raw.split(","):
+        entry = part.strip()
+        if not entry:
+            continue
+        node_raw, sep, key_raw = entry.partition("=")
+        parsed = _channel_key_pair(node_raw, key_raw) if sep else None
+        if parsed is None:
+            logger.warning("Ignoring channel node key entry that is not !node=<32-byte key>")
+            continue
+        node_id, key = parsed
+        keys[node_id] = key
+    return keys
+
+
+def _channel_keys_from_mapping(raw: Mapping[Any, Any]) -> dict[str, bytes]:
+    keys: dict[str, bytes] = {}
+    for node_raw, key_raw in raw.items():
+        parsed = _channel_key_pair(node_raw, key_raw)
+        if parsed is None:
+            logger.warning(
+                "Ignoring channel node key for %s: need a !node id and a 32-byte key",
+                node_raw,
+            )
+            continue
+        node_id, key = parsed
+        keys[node_id] = key
+    return keys
+
+
+def channel_node_keys(
+    env: Mapping[str, str], extra: Mapping[str, Any] | None = None
+) -> dict[str, bytes]:
+    """X25519 public keys the operator configured for channel sender checks.
+
+    ``MESHTASTIC_CHANNEL_NODE_KEYS`` wins over plugin extra
+    ``channel_node_keys``. A string is comma-separated ``!node=<key>``
+    entries; extra may also be a map of node id to key. Each key is 32
+    bytes, hex or base64 — the node's X25519 ``publicKey``, not an Ed25519
+    key and not a key learned from NodeInfo. Invalid entries are skipped.
     """
-    if _packet_get(packet, "pkiEncrypted", "pki_encrypted") is not True:
-        return False
-    return _packet_get(packet, "viaMqtt", "via_mqtt") is not True
+    raw = env.get("MESHTASTIC_CHANNEL_NODE_KEYS")
+    if not raw and extra:
+        raw = extra.get("channel_node_keys")
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        return _channel_keys_from_string(raw)
+    if isinstance(raw, Mapping):
+        return _channel_keys_from_mapping(raw)
+    logger.warning("Channel node keys must be a string or a map of node id to public key")
+    return {}
 
 
-def channel_sender_verified(packet: Any, interface: Any, sender: str) -> bool:
-    """Whether a channel packet's claimed sender is cryptographically bound.
+def channel_sender_verified(packet: Any, sender: str, configured_keys: Mapping[str, bytes]) -> bool:
+    """Whether channel text is signed by the operator's key for this node.
 
-    Channel AES-CTR with a PSK does not authenticate ``from``, and the
-    default channel key is public, so an unsigned packet can name any node.
-    Accept the claim when the local radio set envelope ``pkiEncrypted``
-    (it decrypted the packet under PKI) or when an XEdDSA signature verifies
-    against the public key already stored for ``sender``. A ``xeddsaSigned``
-    boolean is not that proof, and neither is a key carried on the packet.
+    The node-database public key is not a trust anchor: NodeInfo is an
+    unsigned channel packet, and the Python library replaces ``user`` with
+    no key compare. Accept the packet only when its XEdDSA signature
+    verifies against the public key configured for ``sender``. No configured
+    key means drop. A key on the packet, a ``xeddsaSigned`` flag, and
+    ``pkiEncrypted`` are not this proof.
     """
-    if _radio_pki_encrypted(packet):
-        return True
-    public_key = _stored_node_public_key(interface, sender)
-    if public_key is None:
+    node_id = _canonical_node_id(sender)
+    if node_id is None:
         return False
-    return _xeddsa_signature_verifies(packet, sender, public_key)
+    public_key = configured_keys.get(node_id)
+    if not isinstance(public_key, bytes) or len(public_key) != _CURVE25519_KEY_LEN:
+        return False
+    return _xeddsa_signature_verifies(packet, node_id, public_key)
 
 
 def extract_text(decoded: dict[str, Any]) -> str | None:

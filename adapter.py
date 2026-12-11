@@ -480,6 +480,7 @@ class MeshtasticAdapter(BasePlatformAdapter):
             if os.getenv("MESHTASTIC_ALLOW_CHANNELS")
             else extra.get("allow_channels", False)
         )
+        self._channel_node_keys = inbound.channel_node_keys(os.environ, extra)
 
         self.allowed_nodes: set[str] = set()
         if allowed_nodes_raw:
@@ -2126,12 +2127,11 @@ class MeshtasticAdapter(BasePlatformAdapter):
             # lives in inbound.channel_sender_verified; this is the gate
             # before handle_message.
             if result.is_broadcast and not inbound.channel_sender_verified(
-                packet, interface, sender
+                packet, sender, self._channel_node_keys
             ):
                 logger.info(
-                    "Ignoring channel/broadcast message from %s: sender identity "
-                    "is not verified (PKI or XEdDSA). A channel PSK does not "
-                    "authenticate the node id",
+                    "Ignoring channel/broadcast message from %s: XEdDSA signature "
+                    "did not verify against the public key configured for that node",
                     sender,
                 )
                 return
