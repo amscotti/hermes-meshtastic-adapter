@@ -2122,6 +2122,20 @@ class MeshtasticAdapter(BasePlatformAdapter):
                 )
                 return
 
+            # Channel AES-CTR does not authenticate ``from``. The decision
+            # lives in inbound.channel_sender_verified; this is the gate
+            # before handle_message.
+            if result.is_broadcast and not inbound.channel_sender_verified(
+                packet, interface, sender
+            ):
+                logger.info(
+                    "Ignoring channel/broadcast message from %s: sender identity "
+                    "is not verified (PKI or XEdDSA). A channel PSK does not "
+                    "authenticate the node id",
+                    sender,
+                )
+                return
+
             if result.is_broadcast:
                 # Scoped channel group chat session
                 channel_name = inbound.resolve_channel_name(interface, result.channel_index)

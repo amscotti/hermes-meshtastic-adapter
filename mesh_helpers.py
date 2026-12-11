@@ -35,6 +35,38 @@ POSITION_STALE_AFTER_SECS = 6 * 3600
 HISTORY_MAX_WINDOW_HOURS = 30 * 24
 HISTORY_WINDOW_ROW_CAP = 500
 
+# NodeInfo longName/shortName are whatever a node transmitted. Tool payloads
+# keep them so the model can report who it heard, and label them so they are
+# not read as instructions.
+UNTRUSTED_MESH_TEXT = "untrusted_mesh_text"
+
+# Node-DB keys that can carry secrets (session keys, PSKs, private keys).
+# Matched on the alnum-only lowercase form so Admin_Session_PassKey and
+# adminSessionPassKey are the same field. Dropped regardless of value type:
+# a base64 string is still the key.
+_RAW_DROP_KEYS = frozenset(
+    {
+        "adminsessionpasskey",
+        "adminkey",
+        "privatekey",
+        "sessionkey",
+        "sessionpasskey",
+        "presharedkey",
+        "channelpsk",
+        "psk",
+        "password",
+        "passphrase",
+        "passkey",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "lastreceived",
+    }
+)
+
+_RAW_DROP = object()
+
 __all__ = [
     "DIRECT_RANGE_WINDOW_SECS",
     "HISTORY_MAX_WINDOW_HOURS",
@@ -52,6 +84,7 @@ __all__ = [
     "history_window_params",
     "json_safe",
     "link_facts",
+    "UNTRUSTED_MESH_TEXT",
     "node_display_name",
     "normalize_position_payload",
     "numeric_epoch",
@@ -419,6 +452,7 @@ def format_node_summary(
         "node_id": nid,
         "long_name": user.get("longName", "Unknown"),
         "short_name": user.get("shortName", "???"),
+        "name_trust": UNTRUSTED_MESH_TEXT,
         "hw_model": user.get("hwModel", "Unknown"),
         "role": user.get("role", "Unknown"),
         "battery_level": metrics.get("batteryLevel", "N/A"),
@@ -626,17 +660,58 @@ def _json_encodable(value: Any) -> bool:
     return value is None or isinstance(value, (str, int, float, bool, dict, list, tuple))
 
 
-def raw_node_info(info: dict[str, Any]) -> Any:
-    """JSON-safe node DB entry for ``mesh_node_info``, without the last packet.
+def _raw_field_key(key: Any) -> str:
+    return "".join(ch for ch in str(key).lower() if ch.isalnum())
 
-    The library stores that packet on ``lastReceived``. A text packet, and
-    range-test or detection-sensor packets that share its handler, carries
-    the plaintext in ``decoded.text``. The allowlist drops unauthorized text
-    before it reaches the agent, and echoing the packet would hand that body
-    back for any heard node. ``json_safe`` still drops the protobuf ``raw``
-    objects and the binary ``adminSessionPassKey``.
+
+def _sanitize_raw_value(value: Any) -> Any:
+    """Copy a node-DB value down to numbers and bools.
+
+    Strings are omitted: NodeInfo text is attacker-controlled, and this blob
+    is visible for every heard node, before the allowlist. Secret-like keys
+    are omitted even when the value is not a string (a byte list, a nested
+    dict). Non-finite floats and non-JSON objects are omitted too.
     """
-    return json_safe({key: value for key, value in info.items() if key != "lastReceived"})
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if _raw_field_key(key) in _RAW_DROP_KEYS:
+                continue
+            child = _sanitize_raw_value(item)
+            if child is _RAW_DROP:
+                continue
+            cleaned[str(key)] = child
+        return cleaned if cleaned else _RAW_DROP
+    if isinstance(value, (list, tuple)):
+        items: list[Any] = []
+        for item in value:
+            child = _sanitize_raw_value(item)
+            if child is not _RAW_DROP:
+                items.append(child)
+        return items if items else _RAW_DROP
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else _RAW_DROP
+    return _RAW_DROP
+
+
+def raw_node_info(info: dict[str, Any]) -> Any:
+    """Numeric node-DB snapshot for ``mesh_node_info``.
+
+    ``lastReceived`` is omitted (it carries decrypted text). Secret-like
+    fields are omitted whether they are bytes or strings — a string
+    ``adminSessionPassKey`` is still the session key. Every other string is
+    omitted too, matching the inbound rule that pre-auth mesh data is
+    numeric. Names stay on the tool's ``long_name`` / ``short_name`` fields,
+    labeled ``name_trust``. The input dict is not mutated.
+    """
+    sanitized = _sanitize_raw_value(info)
+    if sanitized is _RAW_DROP:
+        return {}
+    return sanitized
 
 
 def requested_node(args: dict, adapter_inst: Any) -> tuple[str | None, str | None]:

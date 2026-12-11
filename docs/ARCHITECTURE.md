@@ -39,7 +39,11 @@ Three constraints shape almost every design choice:
    caller’s loop — never bare `asyncio.Future`s shared across loops.
 3. **Untrusted mesh input.** Every heard node may update freshness and
    telemetry (observability). Only **TEXT** from authorized nodes is bridged
-   to Hermes — the only path carrying attacker-controlled content.
+   to Hermes — the only path carrying attacker-controlled content. Channel
+   text also needs a verified sender (`pkiEncrypted` from the local radio,
+   or an XEdDSA signature checked against the node's stored public key).
+   The channel PSK does not authenticate `from`. A `viaMqtt` packet cannot
+   use the PKI flag as that proof.
 
 Secondary constraints that still drive features:
 
@@ -179,8 +183,11 @@ mesh packet (pubsub thread)
             ① pubsub ACK upgrade (implicit → real only; never resolve PENDING)
             ② InboundProcessor.process  (freshness + telemetry for all nodes)
             ③ solicited maybe_resolve   (before TEXT auth drop)
-            ④ TEXT + authorized → MessageEvent / handle_message
-               else drop (channels still opt-in via MESHTASTIC_ALLOW_CHANNELS)
+            ④ TEXT + allowlisted → MessageEvent / handle_message
+               DMs: the allowlist is enough
+               channel: also MESHTASTIC_ALLOW_CHANNELS, and pkiEncrypted
+               or a verified XEdDSA signature (stored public key, not the
+               packet's own key). Otherwise drop
             ⑤ unauthorized DM + MESHTASTIC_FORWARD_UNKNOWN → forwarding.py
                relays it to the owner's node (never to the agent)
 ```
@@ -291,7 +298,8 @@ LoRa is shared medium. Features should prefer:
 - Short tool-progress blurbs over full tool chrome (both Hermes progress paths)
 - A numbered `/model` menu (`send_model_picker`) instead of Hermes' Markdown model list
 - Successful no-op `edit_message` (never “fail the edit to skip progress”)
-- DMs by default; channels opt-in (`MESHTASTIC_ALLOW_CHANNELS`)
+- DMs by default; channels opt-in (`MESHTASTIC_ALLOW_CHANNELS`) and, when
+  enabled, only for PKI-encrypted or XEdDSA-verified senders
 - Forwarding of unknown DMs opt-in, rate limited per sender, DMs only
 - One-node solicited requests, no automatic mesh sweeps
 - Age/provenance in tool payloads (`heard_directly`, hops, stale position)

@@ -98,6 +98,7 @@ _adapter_lock = threading.RLock()
 # referencing meshtastic_tools._link_facts etc. working unchanged.
 try:
     from .mesh_helpers import (
+        UNTRUSTED_MESH_TEXT,
         assess_signal_quality,
         channel_entry,
         clamp,
@@ -120,6 +121,7 @@ try:
     )
 except ImportError:
     from mesh_helpers import (
+        UNTRUSTED_MESH_TEXT,
         assess_signal_quality,
         channel_entry,
         clamp,
@@ -281,6 +283,7 @@ async def handle_mesh_node_info(args: dict, **kwargs) -> str:
         "num": info.get("num"),
         "long_name": user.get("longName"),
         "short_name": user.get("shortName"),
+        "name_trust": UNTRUSTED_MESH_TEXT,
         "hardware_model": user.get("hwModel"),
         "role": user.get("role"),
         "firmware_version": _local_firmware_version(iface, node_id, adapter_inst),

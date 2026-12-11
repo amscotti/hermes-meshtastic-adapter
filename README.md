@@ -106,7 +106,7 @@ Environment variables:
 | `MESHTASTIC_ALLOWED_NODES` | No | Empty | Preferred allowlist. Comma-separated node IDs that may talk to Hermes. |
 | `MESHTASTIC_ALLOWED_USERS` | No | Empty | Legacy alias for `MESHTASTIC_ALLOWED_NODES`. |
 | `MESHTASTIC_ALLOW_ALL_USERS` | No | `false` | If true, any mesh node may talk to Hermes. Use with caution. |
-| `MESHTASTIC_ALLOW_CHANNELS` | No | `false` | If true, the agent also answers **channel/broadcast** messages (replying into the shared channel). Off by default so the agent only responds to direct messages and never spams a public channel's airtime. |
+| `MESHTASTIC_ALLOW_CHANNELS` | No | `false` | If true, the agent also answers **channel/broadcast** messages (replying into the shared channel). Off by default so the agent only responds to direct messages and never spams a public channel's airtime. When enabled, channel text is bridged only if the packet is PKI-encrypted or carries an XEdDSA signature that verifies against that node's stored public key. The channel PSK does not authenticate the sender. |
 | `MESHTASTIC_FORWARD_UNKNOWN` | No | `false` | If true, a **direct message from a node that is not allowlisted** is forwarded to the owner's node (`✉ Name (!id): text`) and the sender gets a one-line auto-reply naming where it went. The agent never sees that text. Channel/broadcast messages are never forwarded. |
 | `MESHTASTIC_FORWARD_TO` | No | First allowlisted node | Node that receives forwarded messages. |
 | `MESHTASTIC_FORWARD_LANG` | No | `en` | Language of the auto-reply: `en` or `ru`. |

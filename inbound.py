@@ -11,6 +11,7 @@ decisions that used to live inline in that method:
 - self-echo filtering,
 - observability routing (signal / telemetry / position persistence),
 - the authz pre-check that guards the only attacker-controlled path (text),
+  including the channel-identity check (PKI or a verified XEdDSA signature),
 - text extraction and the metadata / message-id / timestamp decisions.
 
 Everything here is synchronous by design: it runs on the platform loop inside
@@ -73,6 +74,9 @@ _RX_TIME_FLOOR = datetime(2020, 1, 1)
 _NODE_ID_MAX_LEN = 32
 
 # Envelope keys surfaced in the packet metadata block.
+# ``pkiEncrypted`` is also an auth input for channel text
+# (``channel_sender_verified``). It is the local radio's attestation that it
+# decrypted the packet under PKI, read from the envelope — not from ``decoded``.
 _METADATA_KEYS = (
     "id",
     "rxTime",
@@ -84,6 +88,17 @@ _METADATA_KEYS = (
     "relayNode",
     "transportMechanism",
 )
+
+# Firmware XEdDSA signing buffer (CryptoEngine::buildSigningBuffer).
+# version(1) | from | id | to | portnum | request_id | reply_id | emoji | bitfield | flags(1)
+_XEDDSA_SIGNING_VERSION = 0x01
+_XEDDSA_FLAG_WANT_RESPONSE = 0x01
+_XEDDSA_FLAG_HAS_BITFIELD = 0x02
+_XEDDSA_SIGNATURE_LEN = 64
+_CURVE25519_KEY_LEN = 32
+_CURVE25519_P = 2**255 - 19
+_TEXT_PORTNUM = 1
+_crypto_missing_logged = False
 
 
 class FreshnessStore(Protocol):
@@ -287,6 +302,10 @@ def is_authorized_node(node_id: str, *, allow_all: bool, allowed_nodes: set[str]
     without a single leading ``!`` and case-insensitively. Ids with more than
     one leading ``!`` are malformed and never authorized — stripping every bang
     would let ``"!!<allowed-id>"`` pass the gate.
+
+    This is an exact id match. It is not a proof that the sender holds that
+    node's key. Channel text also has to pass ``channel_sender_verified``
+    before it is bridged: a channel PSK does not authenticate ``from``.
     """
     if allow_all:
         return True
@@ -295,6 +314,333 @@ def is_authorized_node(node_id: str, *, allow_all: bool, allowed_nodes: set[str]
         return False
     bare = nid[1:] if nid.startswith("!") else nid
     return nid in allowed_nodes or bare in allowed_nodes
+
+
+def _as_u32(value: Any) -> int | None:
+    """Unsigned 32-bit int, or None. Bool is rejected (``bool`` is a subclass of ``int``)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 0 <= value < 2**32:
+        return value
+    return None
+
+
+def _node_num_from_id(node_id: Any) -> int | None:
+    """Parse ``!`` + 8 hex into a node number. Anything else is None."""
+    if not isinstance(node_id, str):
+        return None
+    text = node_id.strip().lower()
+    if text.startswith("!"):
+        text = text[1:]
+    if len(text) != 8 or any(c not in "0123456789abcdef" for c in text):
+        return None
+    return int(text, 16)
+
+
+def _node_num_value(value: Any) -> int | None:
+    """A node number from an int or a ``!``-hex string."""
+    if isinstance(value, str):
+        return _node_num_from_id(value)
+    return _as_u32(value)
+
+
+def _dest_num_value(value: Any) -> int | None:
+    """A destination node number. Broadcast strings collapse to ``0xFFFFFFFF``."""
+    if isinstance(value, str) and is_broadcast_dest(value):
+        return 0xFFFFFFFF
+    return _node_num_value(value)
+
+
+def _wire_node_num(packet: Any, keys: tuple[str, ...], *, broadcast_ok: bool) -> int | None:
+    """The node number carried by the first present envelope key.
+
+    When more than one key is present they must agree. A present-but-garbage
+    value fails closed rather than falling through to the next key.
+    """
+    found: int | None = None
+    seen = False
+    for key in keys:
+        if isinstance(packet, dict) and key not in packet:
+            continue
+        raw = _packet_get(packet, key)
+        if raw is None:
+            continue
+        seen = True
+        num = _dest_num_value(raw) if broadcast_ok else _node_num_value(raw)
+        if num is None or (found is not None and found != num):
+            return None
+        found = num
+    return found if seen else None
+
+
+def _agreed_sender_num(packet: Any, sender: str) -> int | None:
+    """Wire ``from`` only when it is the same node the allowlist accepted."""
+    claimed = _node_num_from_id(sender)
+    wire = _wire_node_num(packet, ("from", "fromId"), broadcast_ok=False)
+    if claimed is None or wire is None or claimed != wire:
+        return None
+    return claimed
+
+
+def _decode_hex(text: str, length: int) -> bytes | None:
+    if len(text) != length * 2:
+        return None
+    try:
+        return bytes.fromhex(text)
+    except ValueError:
+        return None
+
+
+def _decode_b64(text: str, length: int) -> bytes | None:
+    import base64
+
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (ValueError, TypeError):
+        return None
+    return raw if len(raw) == length else None
+
+
+def _is_byte_list(value: list[Any], length: int) -> bool:
+    if len(value) != length:
+        return False
+    return all(
+        isinstance(item, int) and not isinstance(item, bool) and 0 <= item <= 255 for item in value
+    )
+
+
+def _decode_fixed_bytes(value: Any, length: int) -> bytes | None:
+    """Decode a fixed-length key or signature from bytes, hex, base64, or a byte list."""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        return raw if len(raw) == length else None
+    if isinstance(value, str):
+        text = value.strip()
+        hexed = _decode_hex(text, length)
+        return hexed if hexed is not None else _decode_b64(text, length)
+    if isinstance(value, list) and _is_byte_list(value, length):
+        return bytes(value)
+    return None
+
+
+def _stored_node_public_key(interface: Any, sender: str) -> bytes | None:
+    """X25519 public key already stored for ``sender``.
+
+    The packet's own ``publicKey`` is ignored: the sender chose that key, so
+    it cannot prove the allowlisted id.
+    """
+    nodes = getattr(interface, "nodes", None)
+    if not isinstance(nodes, dict):
+        return None
+    node = nodes.get(sender)
+    if not isinstance(node, dict):
+        return None
+    user = node.get("user")
+    if not isinstance(user, dict):
+        return None
+    for key in ("publicKey", "public_key"):
+        if key not in user:
+            continue
+        decoded = _decode_fixed_bytes(user[key], _CURVE25519_KEY_LEN)
+        if decoded is not None:
+            return decoded
+    return None
+
+
+def _portnum_u32(value: Any) -> int | None:
+    if isinstance(value, str):
+        if value.strip() in ("TEXT_MESSAGE_APP", "TEXT_MESSAGE"):
+            return _TEXT_PORTNUM
+        return None
+    return _as_u32(value)
+
+
+def _present_u32(decoded: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    """A present integer field, or 0 when every key is absent. Invalid values fail."""
+    for key in keys:
+        if key in decoded and decoded[key] is not None:
+            return _as_u32(decoded[key])
+    return 0
+
+
+def _present_bool(decoded: dict[str, Any], keys: tuple[str, ...]) -> bool | None:
+    for key in keys:
+        if key in decoded and decoded[key] is not None:
+            value = decoded[key]
+            if isinstance(value, bool):
+                return value
+            return None
+    return False
+
+
+def _bitfield_state(decoded: dict[str, Any]) -> tuple[int | None, bool]:
+    """Return ``(value, present)``. Absent signs as 0 with the presence flag clear."""
+    for key in ("bitfield", "bit_field"):
+        if key in decoded and decoded[key] is not None:
+            value = _as_u32(decoded[key])
+            if value is None:
+                return None, False
+            return value, True
+    return 0, False
+
+
+def _signing_header_fields(decoded: dict[str, Any]) -> tuple[int, int, int, int, int, int] | None:
+    portnum = _portnum_u32(decoded.get("portnum"))
+    request_id = _present_u32(decoded, ("requestId", "request_id"))
+    reply_id = _present_u32(decoded, ("replyId", "reply_id"))
+    emoji = _present_u32(decoded, ("emoji",))
+    bitfield, has_bitfield = _bitfield_state(decoded)
+    want = _present_bool(decoded, ("wantResponse", "want_response"))
+    if (
+        not isinstance(portnum, int)
+        or not isinstance(request_id, int)
+        or not isinstance(reply_id, int)
+        or not isinstance(emoji, int)
+        or not isinstance(want, bool)
+        or not isinstance(bitfield, int)
+    ):
+        return None
+    flags = 0
+    if want:
+        flags |= _XEDDSA_FLAG_WANT_RESPONSE
+    if has_bitfield:
+        flags |= _XEDDSA_FLAG_HAS_BITFIELD
+    return (portnum, request_id, reply_id, emoji, bitfield, flags)
+
+
+def _signed_payload(decoded: dict[str, Any]) -> bytes | None:
+    """Payload bytes the firmware signs. Text is only a fallback when payload is absent."""
+    if "payload" in decoded and decoded["payload"] is not None:
+        raw = decoded["payload"]
+        if isinstance(raw, str):
+            raw = raw.encode("utf-8")
+        elif isinstance(raw, (bytes, bytearray, memoryview)):
+            raw = bytes(raw)
+        else:
+            return None
+    elif isinstance(decoded.get("text"), str):
+        raw = decoded["text"].encode("utf-8")
+    else:
+        return None
+    if len(raw) > chunking.MAX_MESSAGE_LENGTH:
+        return None
+    return raw
+
+
+def _xeddsa_signing_buffer(packet: Any, sender: str) -> bytes | None:
+    """Bytes covered by a Meshtastic XEdDSA packet signature.
+
+    Layout matches firmware ``buildSigningBuffer``: version, eight
+    little-endian uint32 fields, a flags byte, then the payload. Returns
+    None when the envelope cannot be reconstructed exactly.
+    """
+    from_num = _agreed_sender_num(packet, sender)
+    to_num = _wire_node_num(packet, ("to", "toId"), broadcast_ok=True)
+    packet_id = _as_u32(_packet_get(packet, "id"))
+    decoded = _packet_get(packet, "decoded")
+    if from_num is None or to_num is None or packet_id is None or not isinstance(decoded, dict):
+        return None
+    header = _signing_header_fields(decoded)
+    payload = _signed_payload(decoded)
+    if header is None or payload is None:
+        return None
+    portnum, request_id, reply_id, emoji, bitfield, flags = header
+    out = bytearray(34 + len(payload))
+    out[0] = _XEDDSA_SIGNING_VERSION
+    fields = (from_num, packet_id, to_num, portnum, request_id, reply_id, emoji, bitfield)
+    for index, value in enumerate(fields):
+        start = 1 + index * 4
+        out[start : start + 4] = value.to_bytes(4, "little")
+    out[33] = flags
+    out[34:] = payload
+    return bytes(out)
+
+
+def _curve25519_to_ed25519_public(curve_public: bytes) -> bytes:
+    """X25519 u-coordinate to an Ed25519 public key with the sign bit cleared.
+
+    This is the birational map in RFC 7748 section 4.1, matching firmware
+    ``CryptoEngine::curve_to_ed_pub``. XEdDSA normalizes the sign bit to zero.
+    """
+    u = int.from_bytes(curve_public, "little") & ((1 << 255) - 1)
+    u %= _CURVE25519_P
+    inv = pow((u + 1) % _CURVE25519_P, _CURVE25519_P - 2, _CURVE25519_P)
+    y = ((u - 1) * inv) % _CURVE25519_P
+    out = bytearray(y.to_bytes(32, "little"))
+    out[31] &= 0x7F
+    return bytes(out)
+
+
+def _ed25519_verify(public_key: bytes, signature: bytes, message: bytes) -> bool:
+    """Verify an Ed25519 signature. A missing ``cryptography`` install fails closed."""
+    global _crypto_missing_logged
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError:
+        if not _crypto_missing_logged:
+            _crypto_missing_logged = True
+            logger.warning(
+                "cryptography is not installed; channel XEdDSA signatures cannot be verified"
+            )
+        return False
+    try:
+        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def _packet_signature(packet: Any) -> bytes | None:
+    decoded = _packet_get(packet, "decoded")
+    if not isinstance(decoded, dict):
+        return None
+    for key in ("xeddsaSignature", "xeddsa_signature"):
+        if key in decoded:
+            return _decode_fixed_bytes(decoded[key], _XEDDSA_SIGNATURE_LEN)
+    return None
+
+
+def _xeddsa_signature_verifies(packet: Any, sender: str, public_key: bytes) -> bool:
+    signature = _packet_signature(packet)
+    if signature is None:
+        return False
+    message = _xeddsa_signing_buffer(packet, sender)
+    if message is None:
+        return False
+    ed_public = _curve25519_to_ed25519_public(public_key)
+    return _ed25519_verify(ed_public, signature, message)
+
+
+def _radio_pki_encrypted(packet: Any) -> bool:
+    """True when the local radio, not a relayed MeshPacket publisher, set PKI.
+
+    ``pkiEncrypted`` is the radio's attestation that it decrypted this packet
+    under PKI. MQTT downlink (and some client APIs) carry a whole MeshPacket,
+    so a publisher can set the flag. ``viaMqtt`` means that attestation is
+    not the local radio's.
+    """
+    if _packet_get(packet, "pkiEncrypted", "pki_encrypted") is not True:
+        return False
+    return _packet_get(packet, "viaMqtt", "via_mqtt") is not True
+
+
+def channel_sender_verified(packet: Any, interface: Any, sender: str) -> bool:
+    """Whether a channel packet's claimed sender is cryptographically bound.
+
+    Channel AES-CTR with a PSK does not authenticate ``from``, and the
+    default channel key is public, so an unsigned packet can name any node.
+    Accept the claim when the local radio set envelope ``pkiEncrypted``
+    (it decrypted the packet under PKI) or when an XEdDSA signature verifies
+    against the public key already stored for ``sender``. A ``xeddsaSigned``
+    boolean is not that proof, and neither is a key carried on the packet.
+    """
+    if _radio_pki_encrypted(packet):
+        return True
+    public_key = _stored_node_public_key(interface, sender)
+    if public_key is None:
+        return False
+    return _xeddsa_signature_verifies(packet, sender, public_key)
 
 
 def extract_text(decoded: dict[str, Any]) -> str | None:
@@ -753,7 +1099,9 @@ class InboundProcessor:
         # heard node, BEFORE the auth gate — same rationale as freshness. The
         # allowlist controls who may *talk to the agent* (the prompt-injection
         # surface), not what the agent may see of the mesh. Safe pre-auth:
-        # these handlers persist numeric fields only. The signal fields are
+        # these handlers persist numeric fields only. Tool payloads follow
+        # the same rule (``mesh_helpers.raw_node_info``); names stay available
+        # only as labeled untrusted mesh text. The signal fields are
         # coerced here too (they arrive as raw envelope values that can be
         # strings or NaN), matching the telemetry/position handlers' coercion.
         snr = _coerce_float(norm.snr)
