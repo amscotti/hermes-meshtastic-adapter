@@ -261,6 +261,9 @@ class TestRealLibraryPackets(unittest.TestCase):
         packet, _, signature = _signed_packet()
         self.assertNotIn("xeddsaSignature", packet["decoded"])
         self.assertNotIn("xeddsa_signature", packet["decoded"])
+        # Documents the pinned library's gap. If a bump makes Data.xeddsa_signature a
+        # known field, drop this assertion: the wire parse still finds it and the
+        # dict then carries a matching copy.
         self.assertNotIn(SIGNATURE_FIELD, {f.number for f in mesh_pb2.Data.DESCRIPTOR.fields})
         self.assertEqual(
             xeddsa_signature_from_wire(packet["raw"].decoded.SerializeToString()), signature
