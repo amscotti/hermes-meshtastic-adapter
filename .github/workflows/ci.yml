@@ -19,16 +19,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
-          # Pinned commit for reproducible CI. Bump monthly or per Hermes
-          # release; hermes-drift.yml runs the same gates against latest main
-          # as an early-warning for drift.
-          ref: 470cf66b039c73bdd2c21d43094ce41a4db74eae
+          # Pinned commit for reproducible CI (tag v1.0.0, peeled commit).
+          # Bump monthly or per Hermes release; hermes-drift.yml runs the same
+          # gates against latest main as an early-warning for drift.
+          ref: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d
           path: _deps/hermes-agent
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: |
             requirements.txt
@@ -38,8 +38,13 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e _deps/hermes-agent
+          python -m pip install --upgrade pip uv==0.13.14
+          # Hermes pins its Pillow override in its own [tool.uv]; pip cannot
+          # resolve the browser-harness/Pillow conflict, so install from the
+          # Hermes directory with uv (the same call scripts/setup-dev.sh makes).
+          (cd _deps/hermes-agent && uv pip install --system -e .)
+          # Mixed uv-then-pip is intentional: the repo requirements are pinned in
+          # lockstep with Hermes (ruamel.yaml), so pip is a no-op on Hermes' set.
           python -m pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Check formatting

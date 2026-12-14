@@ -28,10 +28,12 @@ uv pip install -r requirements.txt -r requirements-dev.txt
 ### Clean machine (no local Hermes checkout)
 
 `scripts/setup-dev.sh` bootstraps a machine that has neither `uv` nor
-`~/.hermes/hermes-agent`. It follows `.github/workflows/ci.yml`: Python 3.11,
-`NousResearch/hermes-agent` at the commit that workflow pins (the script
-reads the pin from the workflow), then `uv pip install -e` of that checkout
-plus `requirements.txt` and `requirements-dev.txt` into the repo `.venv`.
+`~/.hermes/hermes-agent`. It follows `.github/workflows/ci.yml`: Python 3.14
+(Hermes 1.0 installs its dependencies only there), `NousResearch/hermes-agent`
+at the commit that workflow pins (the script reads the pin from the workflow),
+then `uv pip install -e` of that checkout (run from inside it so Hermes'
+`[tool.uv]` Pillow override applies) plus `requirements.txt` and
+`requirements-dev.txt` into the repo `.venv`.
 The script installs dependencies and checks out Hermes. Tests use
 `MockSerialInterface`. The plugin's transports are serial, TCP, and that mock.
 
